@@ -13,13 +13,19 @@ import (
 
 // Policy defines PR Guard security policies.
 type Policy struct {
-	ProtectedPaths     []string            `json:"protected_paths"`
-	MaxFiles           int                 `json:"max_files"`
-	MaxChangedLines    int                 `json:"max_changed_lines"`
-	BinaryExtensions   []string            `json:"binary_extensions"`
-	AllowedHosts       []string            `json:"allowed_hosts"`
-	ExemptAuthors      ExemptAuthors       `json:"exempt_authors"`
-	SuspiciousPatterns []SuspiciousPattern `json:"suspicious_patterns"`
+	ProtectedPaths         []string            `json:"protected_paths"`
+	MaxFiles               int                 `json:"max_files"`
+	MaxChangedLines        int                 `json:"max_changed_lines"`
+	BinaryExtensions       []string            `json:"binary_extensions"`
+	MediaExtensions        []string            `json:"media_extensions"`
+	RiskyFilePatterns      []string            `json:"risky_file_patterns"`
+	EditorAutorunPaths     []string            `json:"editor_autorun_paths"`
+	NetworkAllowedPackages []string            `json:"network_allowed_packages"`
+	AllowedSecretEnvVars   []string            `json:"allowed_secret_env_vars"`
+	AllowedHosts           []string            `json:"allowed_hosts"`
+	ExfilHosts             []string            `json:"exfil_hosts"`
+	ExemptAuthors          ExemptAuthors       `json:"exempt_authors"`
+	SuspiciousPatterns     []SuspiciousPattern `json:"suspicious_patterns"`
 
 	compiledPatterns []compiledPattern
 }
@@ -32,10 +38,11 @@ type ExemptAuthors struct {
 
 // SuspiciousPattern specifies a regular expression check for diffs.
 type SuspiciousPattern struct {
-	Name     string `json:"name"`
-	Regex    string `json:"regex"`
-	Severity string `json:"severity"`
-	Notes    string `json:"notes"`
+	Name      string `json:"name"`
+	Regex     string `json:"regex"`
+	Severity  string `json:"severity"`
+	FileScope string `json:"file_scope"`
+	Notes     string `json:"notes"`
 }
 
 type compiledPattern struct {
@@ -154,8 +161,20 @@ func parseYAML(content string, p *Policy) error {
 				p.ProtectedPaths = append(p.ProtectedPaths, cleanYAMLString(itemVal))
 			case "binary_extensions":
 				p.BinaryExtensions = append(p.BinaryExtensions, cleanYAMLString(itemVal))
+			case "media_extensions":
+				p.MediaExtensions = append(p.MediaExtensions, cleanYAMLString(itemVal))
+			case "risky_file_patterns":
+				p.RiskyFilePatterns = append(p.RiskyFilePatterns, cleanYAMLString(itemVal))
+			case "editor_autorun_paths":
+				p.EditorAutorunPaths = append(p.EditorAutorunPaths, cleanYAMLString(itemVal))
+			case "network_allowed_packages":
+				p.NetworkAllowedPackages = append(p.NetworkAllowedPackages, cleanYAMLString(itemVal))
+			case "allowed_secret_env_vars":
+				p.AllowedSecretEnvVars = append(p.AllowedSecretEnvVars, cleanYAMLString(itemVal))
 			case "allowed_hosts":
 				p.AllowedHosts = append(p.AllowedHosts, cleanYAMLString(itemVal))
+			case "exfil_hosts":
+				p.ExfilHosts = append(p.ExfilHosts, cleanYAMLString(itemVal))
 			case "exempt_authors":
 				cleanVal := cleanYAMLString(itemVal)
 				switch subSection {
@@ -190,6 +209,8 @@ func parseYAML(content string, p *Policy) error {
 					currentPattern.Regex = cleanYAMLString(fieldVal)
 				case "severity":
 					currentPattern.Severity = cleanYAMLString(fieldVal)
+				case "file_scope":
+					currentPattern.FileScope = cleanYAMLString(fieldVal)
 				case "notes":
 					currentPattern.Notes = cleanYAMLString(fieldVal)
 				}
@@ -218,6 +239,8 @@ func parsePatternField(line string, pat *SuspiciousPattern) {
 		pat.Regex = val
 	case "severity":
 		pat.Severity = val
+	case "file_scope":
+		pat.FileScope = val
 	case "notes":
 		pat.Notes = val
 	}

@@ -33,12 +33,72 @@ binary_extensions:
   - ".gz"
   - ".zip"
   - ".7z"
+  - ".pdf"
+
+# Extensions recognized as media, font, or image assets (adding these triggers REVIEW)
+media_extensions:
   - ".png"
   - ".jpg"
   - ".jpeg"
   - ".gif"
+  - ".svg"
   - ".ico"
-  - ".pdf"
+  - ".webp"
+  - ".bmp"
+  - ".woff"
+  - ".woff2"
+  - ".ttf"
+  - ".otf"
+  - ".eot"
+  - ".mp3"
+  - ".mp4"
+  - ".wav"
+  - ".ogg"
+  - ".webm"
+  - ".avi"
+
+# Patterns of risky file names or extensions requiring manual review
+risky_file_patterns:
+  - ".env*"
+  - "*.pem"
+  - "*.key"
+  - "id_rsa*"
+  - ".npmrc"
+  - "Makefile"
+  - "package.json"
+
+# Editor auto-run and hook configuration directories requiring review
+editor_autorun_paths:
+  - ".vscode/**"
+  - ".devcontainer/**"
+  - ".husky/**"
+  - ".githooks/**"
+  - ".envrc"
+
+# Packages authorized to perform outbound network connections
+network_allowed_packages:
+  - "internal/webhook"
+  - "internal/measure"
+  - "internal/reference"
+  - "tools/prguard"
+
+# Approved environment variable names for secret reads (from .env.example)
+allowed_secret_env_vars:
+  - "DATABASE_URL"
+  - "HORIZON_URL"
+  - "SELL_AMOUNT"
+  - "MEASURE_INTERVAL"
+  - "DEGRADED_LOSS_PCT"
+  - "UNUSABLE_LOSS_PCT"
+  - "REFERENCE_RATE_URL"
+  - "WEBHOOK_URL"
+  - "CORRIDORS_FILE"
+  - "LISTEN_ADDR"
+  - "CORS_ALLOWED_ORIGINS"
+  - "RATE_LIMIT_ENABLED"
+  - "RATE_LIMIT_RPS"
+  - "RATE_LIMIT_BURST"
+  - "TRUST_PROXY"
 
 # Approved external hosts for URLs in patch diffs
 allowed_hosts:
@@ -52,6 +112,14 @@ allowed_hosts:
   - "shields.io"
   - "stellar.org"
   - "stellar.expert"
+
+# Known data exfiltration, tunneling, or temporary upload host patterns
+exfil_hosts:
+  - "webhook.site"
+  - "requestbin"
+  - "pastebin"
+  - "ngrok"
+  - "transfer.sh"
 
 # Author exemptions
 exempt_authors:
@@ -67,49 +135,83 @@ suspicious_patterns:
   - name: "go_mod_replace"
     regex: "(?m)^\\+.*replace\\s+.*=>"
     severity: "REVIEW"
+    file_scope: "code"
     notes: "Fork replacement or module redirection directive in go.mod; supply-chain risk."
 
   - name: "os_exec"
     regex: "(?m)^\\+.*\"os/exec\""
     severity: "REVIEW"
+    file_scope: "code"
     notes: "Direct OS command execution via os/exec package."
 
   - name: "syscall"
     regex: "(?m)^\\+.*\"(?:syscall|golang\\.org/x/sys(?:/[a-z0-9_]+)*)\""
     severity: "REVIEW"
+    file_scope: "code"
     notes: "Direct low-level system call or x/sys import."
 
   - name: "unsafe"
     regex: "(?m)^\\+.*\"unsafe\""
     severity: "REVIEW"
+    file_scope: "code"
     notes: "Unsafe pointer operations bypass Go memory safety."
 
   - name: "plugin"
     regex: "(?m)^\\+.*\"plugin\""
     severity: "REVIEW"
+    file_scope: "code"
     notes: "Dynamic plugin loading can execute untrusted native shared objects."
 
   - name: "go_generate"
     regex: "(?m)^\\+\\s*//go:generate\\b"
     severity: "REVIEW"
+    file_scope: "code"
     notes: "Build-time code generation directive may run arbitrary commands."
 
   - name: "shell_download"
     regex: "(?m)^\\+.*\\b(?:curl\\s+[^\n]*|wget\\s+[^\n]*|\\|\\s*(?:ba)?sh\\b|bash\\s+-c|sh\\s+-c)"
     severity: "REVIEW"
+    file_scope: "any"
     notes: "Shell-based remote downloads or piped shell executions."
 
   - name: "long_encoded_blob"
     regex: "(?m)^\\+.*(?:\\b[A-Za-z0-9+/]{80,}={0,2}\\b|\\b[0-9a-fA-F]{80,}\\b)"
     severity: "REVIEW"
+    file_scope: "code"
     notes: "Long base64 or hexadecimal encoded string; possible obfuscation or hidden payload."
 
   - name: "sensitive_file_or_env_access"
     regex: "(?m)^\\+.*(?:(?:~|\\$HOME|/home/[^/\\s]+)/\\.ssh\\b|/\\.ssh/|\\.aws/(?:credentials|config)|/\\.aws\\b|\\.npmrc\\b|/etc/passwd\\b|os\\.Environ\\(\\))"
     severity: "REVIEW"
+    file_scope: "any"
     notes: "Access to private SSH keys, AWS credentials, npmrc tokens, system files, or environment dump."
 
   - name: "crypto_miner_keywords"
     regex: "(?i)(?m)^\\+.*\\b(?:stratum\\+(?:tcp|ssl)|cryptonight|xmrig|minergate|coinhive|monero|hashrate)\\b"
     severity: "REVIEW"
+    file_scope: "any"
     notes: "Cryptocurrency mining protocols, pool addresses, or mining software references."
+
+  - name: "whitespace_hidden"
+    regex: "(?m)^\\+.*[ \t]{40,}\\S"
+    severity: "REVIEW"
+    file_scope: "code"
+    notes: "Non-whitespace token hidden after 40+ consecutive spaces or tabs."
+
+  - name: "build_tricks"
+    regex: "(?m)^\\+.*\\b(?:import\\s+\"C\"|#cgo\\b|//go:linkname\\b|//go:embed\\b)"
+    severity: "REVIEW"
+    file_scope: "code"
+    notes: "CGo compilation, symbol linkname redirection, or embed compiler directives."
+
+  - name: "reverse_shell"
+    regex: "(?m)^\\+.*(?:/dev/tcp/|\\bnc\\s+-e\\b|bash\\s+-i\\s+>&|\\bmkfifo\\b|\\bsocat\\b)"
+    severity: "REVIEW"
+    file_scope: "any"
+    notes: "Signatures of reverse shells or interactive socket redirection."
+
+  - name: "dependency_redirect"
+    regex: "(?m)^\\+.*(?:(?:export\\s+)?(?:GOFLAGS|GOPROXY|GONOSUMDB|GOINSECURE|GOPRIVATE)\\s*=|os\\.Setenv\\(\\s*\"(?:GOFLAGS|GOPROXY|GONOSUMDB|GOINSECURE|GOPRIVATE)\")"
+    severity: "REVIEW"
+    file_scope: "any"
+    notes: "Redirection of Go module proxy, sum database, or private module verification."
