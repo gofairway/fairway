@@ -2,15 +2,24 @@ name: PR Guard
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Optional PR number to evaluate (leave empty to sweep all open PRs)'
+        required: false
+        default: ''
+  schedule:
+    - cron: '0 */6 * * *'
 
 permissions:
   contents: read
   pull-requests: write
   issues: write
+  statuses: write
 
 concurrency:
-  group: pr-guard-${{ github.event.pull_request.number }}
+  group: pr-guard-${{ github.event.pull_request.number || github.event.inputs.pr_number || 'sweep' }}
   cancel-in-progress: true
 
 jobs:
@@ -22,11 +31,32 @@ jobs:
     steps:
       - name: Check out base repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: 'go.mod'
+
+      - name: Run PR Guard self-tests
+        id: selftest
+        run: go test -v ./tools/prguard
+
+      - name: Report self-test failure
+        if: failure() && steps.selftest.outcome == 'failure'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -n "$PR_HEAD_SHA" ]; then
+            curl -s -X POST \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github.v3+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$PR_HEAD_SHA" \
+              -d '{"state":"error","context":"PR Guard","description":"PR Guard self-test gate failed on base branch"}'
+          fi
 
       - name: Build PR Guard
         run: go build -v -o /tmp/prguard ./tools/prguard
@@ -35,16 +65,29 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_PATH: ${{ github.event_path }}
           POLICY_PATH: .github/prguard.yml
           CONTRIBUTING_URL: https://github.com/gofairway/fairway/blob/main/CONTRIBUTING.md#protected-paths-and-automated-checks
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          /tmp/prguard \
-            -policy "$POLICY_PATH" \
-            -event "$EVENT_PATH" \
-            -repo "$GITHUB_REPOSITORY" \
-            -pr-number "$PR_NUMBER" \
-            -contributing-url "$CONTRIBUTING_URL" \
-            -apply=true \
-            -exit-code=true
+          if [ "$EVENT_NAME" = "schedule" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -z "$PR_NUMBER" ]; }; then
+            /tmp/prguard \
+              -policy "$POLICY_PATH" \
+              -repo "$GITHUB_REPOSITORY" \
+              -contributing-url "$CONTRIBUTING_URL" \
+              -sweep=true \
+              -apply=true \
+              -exit-code=true
+          else
+            /tmp/prguard \
+              -policy "$POLICY_PATH" \
+              -event "$EVENT_PATH" \
+              -repo "$GITHUB_REPOSITORY" \
+              -pr-number "$PR_NUMBER" \
+              -head-sha "$PR_HEAD_SHA" \
+              -contributing-url "$CONTRIBUTING_URL" \
+              -apply=true \
+              -exit-code=true
+          fi
