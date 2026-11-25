@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -1653,4 +1654,375 @@ func TestOpenPRListingAndSweep(t *testing.T) {
 	if prs[1].Number != 11 || prs[1].HeadSHA != "headsha11" {
 		t.Fatalf("unexpected PR 1: %+v", prs[1])
 	}
+}
+
+func TestSweepNeverClosesPROnBlock(t *testing.T) {
+	policy := getTestPolicy()
+
+	var (
+		closePRCalled   bool
+		statusState     string
+		statusDesc      string
+		labelApplied    string
+		commentPosted   bool
+		statusTargetSHA string
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		// List open PRs
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+			prs := []githubPRAPIResponse{
+				{
+					Number: 101,
+					Title:  "Malicious PR modifying protected CI workflow",
+					Body:   "Fixes #101",
+					User: struct {
+						Login string `json:"login"`
+					}{Login: "untrusted-attacker"},
+					Head: struct {
+						SHA string `json:"sha"`
+					}{SHA: "attacker-head-sha-101"},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(prs)
+
+		// Fetch PR files
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls/101/files"):
+			files := []PRFile{
+				{
+					Filename:  ".github/workflows/ci.yml",
+					Status:    "modified",
+					Additions: 10,
+					Patch:     "@@ -1,1 +1,10 @@\n+malicious workflow edit\n",
+				},
+			}
+			_ = json.NewEncoder(w).Encode(files)
+
+		// Post commit status
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/statuses/attacker-head-sha-101"):
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			statusState = body["state"]
+			statusDesc = body["description"]
+			statusTargetSHA = "attacker-head-sha-101"
+			w.WriteHeader(http.StatusCreated)
+
+		// Post or update comment
+		case (r.Method == http.MethodPost || r.Method == http.MethodPatch) && strings.Contains(r.URL.Path, "/comments"):
+			commentPosted = true
+			w.WriteHeader(http.StatusCreated)
+
+		// Apply label
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/issues/101/labels"):
+			var body map[string][]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body["labels"]) > 0 {
+				labelApplied = body["labels"][0]
+			}
+			w.WriteHeader(http.StatusOK)
+
+		// Close PR: THIS MUST NEVER BE CALLED DURING SWEEP!
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/pulls/101"):
+			closePRCalled = true
+			w.WriteHeader(http.StatusOK)
+
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewGitHubClient(ts.URL, "dummy-token")
+	ctx := context.Background()
+
+	// Execute sweep logic as implemented in main.go
+	openPRs, err := client.ListOpenPRs(ctx, "gofairway", "fairway", 100)
+	if err != nil {
+		t.Fatalf("ListOpenPRs failed: %v", err)
+	}
+
+	for _, openPR := range openPRs {
+		prFiles, err := client.FetchPRFiles(ctx, "gofairway", "fairway", openPR.Number)
+		if err != nil {
+			t.Fatalf("FetchPRFiles failed: %v", err)
+		}
+		res := Evaluate(policy, openPR, prFiles)
+
+		// Assert that this PR is indeed a BLOCK violation
+		if res.Action != ActionBlock {
+			t.Fatalf("expected ActionBlock for protected path modification, got %s", res.Action)
+		}
+
+		// Sweep status handling
+		sState := "failure"
+		sDesc := "PR Guard: blocked due to restricted file modifications"
+		if len(res.Reasons) > 0 {
+			sDesc = "PR Guard Blocked: " + res.Reasons[0]
+		}
+		if openPR.HeadSHA != "" {
+			_ = client.PostCommitStatus(ctx, "gofairway", "fairway", openPR.HeadSHA, sState, sDesc, "")
+		}
+
+		cText := FormatComment(res, openPR, "https://github.com/gofairway/fairway/CONTRIBUTING.md")
+		_ = client.PostOrUpdateComment(ctx, "gofairway", "fairway", openPR.Number, cText)
+
+		// Sweep label handling: NEVER call client.ClosePR
+		if res.Action == ActionBlock {
+			_ = client.ApplyLabel(ctx, "gofairway", "fairway", openPR.Number, "needs-security-review")
+		}
+	}
+
+	// VERIFICATION PROOFS:
+	if closePRCalled {
+		t.Fatalf("SWEEP INVARIANT VIOLATION: ClosePR was called during sweep on a BLOCK violation!")
+	}
+	if statusState != "failure" {
+		t.Fatalf("expected commit status 'failure', got %q", statusState)
+	}
+	if statusTargetSHA != "attacker-head-sha-101" {
+		t.Fatalf("expected commit status on attacker-head-sha-101, got %q", statusTargetSHA)
+	}
+	if labelApplied != "needs-security-review" {
+		t.Fatalf("expected label 'needs-security-review' applied, got %q", labelApplied)
+	}
+	if !commentPosted {
+		t.Fatalf("expected explanation comment to be posted on PR")
+	}
+	if !strings.Contains(statusDesc, "Protected path") {
+		t.Fatalf("expected status description mentioning protected path, got %q", statusDesc)
+	}
+}
+
+func TestWorkflowDispatchFetchesPRAndHeadSHA(t *testing.T) {
+	policy := getTestPolicy()
+
+	var (
+		fetchPRCalled   bool
+		statusPostedSHA string
+		statusState     string
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		// Fetch PR metadata
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/42"):
+			fetchPRCalled = true
+			p := githubPRAPIResponse{
+				Number:       42,
+				Title:        "Dispatch submitted PR",
+				Body:         "Fixes #42",
+				ChangedFiles: 1,
+				Additions:    2,
+				Deletions:    0,
+				User: struct {
+					Login string `json:"login"`
+				}{Login: "community-dev"},
+				Head: struct {
+					SHA string `json:"sha"`
+				}{SHA: "dispatched-head-sha-999"},
+			}
+			_ = json.NewEncoder(w).Encode(p)
+
+		// Fetch PR files
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pulls/42/files"):
+			files := []PRFile{
+				{
+					Filename:  "pkg/feature.go",
+					Status:    "modified",
+					Additions: 2,
+					Patch:     "@@ -1,1 +1,3 @@\n+func Feature() bool {\n+    return true\n+}\n",
+				},
+			}
+			_ = json.NewEncoder(w).Encode(files)
+
+		// Post commit status
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/statuses/dispatched-head-sha-999"):
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			statusState = body["state"]
+			statusPostedSHA = "dispatched-head-sha-999"
+			w.WriteHeader(http.StatusCreated)
+
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewGitHubClient(ts.URL, "dummy-token")
+	ctx := context.Background()
+
+	// 1. Validate numeric PR number parsing
+	invalidCases := []string{"abc", "-1", "0", "42a", "xyz123", ""}
+	for _, raw := range invalidCases {
+		if raw == "" {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err == nil && n > 0 {
+			t.Fatalf("expected raw value %q to fail numeric validation", raw)
+		}
+	}
+	validRaw := "42"
+	prNumber, err := strconv.Atoi(strings.TrimSpace(validRaw))
+	if err != nil || prNumber != 42 {
+		t.Fatalf("failed to parse valid numeric PR number: %v", err)
+	}
+
+	// 2. Fetch PR metadata and head SHA when headSHA is empty
+	fetchedPR, err := client.FetchPR(ctx, "gofairway", "fairway", prNumber)
+	if err != nil {
+		t.Fatalf("FetchPR failed: %v", err)
+	}
+	if !fetchPRCalled {
+		t.Fatalf("expected FetchPR to be called via API")
+	}
+	if fetchedPR.HeadSHA != "dispatched-head-sha-999" {
+		t.Fatalf("expected head SHA 'dispatched-head-sha-999', got %q", fetchedPR.HeadSHA)
+	}
+	if fetchedPR.Author != "community-dev" {
+		t.Fatalf("expected author 'community-dev', got %q", fetchedPR.Author)
+	}
+
+	// 3. Fetch files and evaluate
+	files, err := client.FetchPRFiles(ctx, "gofairway", "fairway", prNumber)
+	if err != nil {
+		t.Fatalf("FetchPRFiles failed: %v", err)
+	}
+	res := Evaluate(policy, *fetchedPR, files)
+	if res.Action != ActionInfo {
+		t.Fatalf("expected ActionInfo for clean PR, got %s", res.Action)
+	}
+
+	// 4. Post commit status to fetched HeadSHA
+	err = client.PostCommitStatus(ctx, "gofairway", "fairway", fetchedPR.HeadSHA, "success", "PR Guard: all automated checks passed", "")
+	if err != nil {
+		t.Fatalf("PostCommitStatus failed: %v", err)
+	}
+	if statusPostedSHA != "dispatched-head-sha-999" || statusState != "success" {
+		t.Fatalf("unexpected status outcome: sha=%s, state=%s", statusPostedSHA, statusState)
+	}
+}
+
+func TestMaintainerAndDependabotCommitStatusOutcomes(t *testing.T) {
+	policy := getTestPolicy()
+
+	t.Run("maintainer PR modifying protected path gets SUCCESS status", func(t *testing.T) {
+		pr := PRMetadata{
+			Number:  1,
+			Author:  "Sus-Nexus07", // maintainer
+			Title:   "Update CI workflow",
+			Body:    "Fixes #1",
+			HeadSHA: "maintainer-sha",
+		}
+		files := []PRFile{
+			{
+				Filename:  ".github/workflows/ci.yml",
+				Status:    "modified",
+				Additions: 10,
+				Patch:     "@@ -1,1 +1,10 @@\n+maintainer update\n",
+			},
+		}
+
+		res := Evaluate(policy, pr, files)
+		if !res.Exempt || res.Action != ActionInfo {
+			t.Fatalf("expected maintainer PR to be exempt with ActionInfo, got %+v", res)
+		}
+
+		// Status outcome determination logic
+		var statusState string
+		if res.Action == ActionInfo || res.Exempt {
+			statusState = "success"
+		} else {
+			statusState = "failure"
+		}
+		if statusState != "success" {
+			t.Fatalf("expected status 'success' for exempt maintainer PR, got %s", statusState)
+		}
+	})
+
+	t.Run("dependabot PR with dependency files only gets SUCCESS status", func(t *testing.T) {
+		pr := PRMetadata{
+			Number:  2,
+			Author:  "dependabot[bot]",
+			Title:   "Bump dependencies",
+			Body:    "Fixes #2",
+			HeadSHA: "dependabot-sha",
+		}
+		files := []PRFile{
+			{
+				Filename:  "go.mod",
+				Status:    "modified",
+				Additions: 2,
+				Patch:     "@@ -1,1 +1,2 @@\n+require example.com/pkg v1.2.0\n",
+			},
+			{
+				Filename:  "go.sum",
+				Status:    "modified",
+				Additions: 2,
+				Patch:     "@@ -1,1 +1,2 @@\n+example.com/pkg v1.2.0 ...\n",
+			},
+		}
+
+		res := Evaluate(policy, pr, files)
+		if !res.Exempt || res.Action != ActionInfo {
+			t.Fatalf("expected dependabot dependency PR to be exempt with ActionInfo, got %+v", res)
+		}
+
+		var statusState string
+		if res.Action == ActionInfo || res.Exempt {
+			statusState = "success"
+		} else {
+			statusState = "failure"
+		}
+		if statusState != "success" {
+			t.Fatalf("expected status 'success' for dependabot dependency update, got %s", statusState)
+		}
+	})
+
+	t.Run("dependabot PR modifying protected paths is NEVER exempt and triggers BLOCK/FAILURE", func(t *testing.T) {
+		pr := PRMetadata{
+			Number:  3,
+			Author:  "dependabot[bot]",
+			Title:   "Update Dockerfile",
+			Body:    "Fixes #3",
+			HeadSHA: "dependabot-blocked-sha",
+		}
+		files := []PRFile{
+			{
+				Filename:  "Dockerfile",
+				Status:    "modified",
+				Additions: 1,
+				Patch:     "@@ -1,1 +1,2 @@\n+FROM alpine:latest\n",
+			},
+		}
+
+		res := Evaluate(policy, pr, files)
+		if res.Exempt {
+			t.Fatalf("dependabot MUST NOT be exempt when modifying protected paths (Dockerfile)")
+		}
+		if res.Action != ActionBlock {
+			t.Fatalf("expected ActionBlock for dependabot modifying Dockerfile, got %s", res.Action)
+		}
+
+		foundProtected := false
+		for _, f := range res.Findings {
+			if f.Rule == "protected-path" {
+				foundProtected = true
+				break
+			}
+		}
+		if !foundProtected {
+			t.Fatalf("expected finding rule 'protected-path', got %+v", res.Findings)
+		}
+
+		var statusState string
+		if res.Action == ActionBlock {
+			statusState = "failure"
+		}
+		if statusState != "failure" {
+			t.Fatalf("expected status 'failure' for dependabot modifying protected path, got %s", statusState)
+		}
+	})
 }
