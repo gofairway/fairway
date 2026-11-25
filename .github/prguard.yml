@@ -199,7 +199,7 @@ suspicious_patterns:
     notes: "Non-whitespace token hidden after 40+ consecutive spaces or tabs."
 
   - name: "build_tricks"
-    regex: "(?m)^\\+.*\\b(?:import\\s+\"C\"|#cgo\\b|//go:linkname\\b|//go:embed\\b)"
+    regex: "(?m)^\\+.*(?:\bimport\\s+\"C\"|#cgo\\b|//go:linkname\\b|//go:embed\\b)"
     severity: "REVIEW"
     file_scope: "code"
     notes: "CGo compilation, symbol linkname redirection, or embed compiler directives."

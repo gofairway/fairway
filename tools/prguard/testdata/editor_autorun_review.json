@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "editor123",
+    "filename": ".vscode/tasks.json",
+    "status": "added",
+    "additions": 5,
+    "deletions": 0,
+    "changes": 5,
+    "patch": "@@ -0,0 +1,5 @@\n+{\n+  \"version\": \"2.0.0\"\n+}"
+  }
+]

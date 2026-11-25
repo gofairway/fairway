@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "risky123",
+    "filename": ".env.production",
+    "status": "added",
+    "additions": 5,
+    "deletions": 0,
+    "changes": 5,
+    "patch": "@@ -0,0 +1,5 @@\n+SECRET_KEY=12345"
+  }
+]

@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "asset123",
+    "filename": "assets/logo.png",
+    "status": "added",
+    "additions": 10,
+    "deletions": 0,
+    "changes": 10,
+    "patch": "@@ -0,0 +1,10 @@\n+PNG image data..."
+  }
+]

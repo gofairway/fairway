@@ -1,0 +1,11 @@
+[
+  {
+    "sha": "bidi123",
+    "filename": "cmd/fairway/worker.go",
+    "status": "modified",
+    "additions": 2,
+    "deletions": 0,
+    "changes": 2,
+    "patch": "@@ -10,2 +10,4 @@\n+func process() {\n+\t// Tro\u202ejna horse comment\n+}"
+  }
+]
