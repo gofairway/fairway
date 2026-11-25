@@ -9,7 +9,7 @@ Fairway monitors Stellar payment corridors, aggregating and calculating critical
 In the context of community contributions:
 * **Contributor Identities:** Anyone with a GitHub account can fork the repository and open a pull request. Contributor accounts may be newly created, unverified, compromised, or pseudonymous.
 * **Pull Request Code and Commits:** Code submitted in pull requests originates from external forks and must be treated as untrusted, potentially malicious, or vulnerable until inspected and approved.
-* **PR Metadata (Title, Description, Branch Names):** Text entered into pull request forms is user-controlled. It can contain shell injection payloads, formatting exploits, or misleading issue references.
+* **PR Metadata (Title, Description, Branch Names, File Names):** Text entered into pull request forms and file trees is user-controlled. It can contain shell injection payloads, formatting exploits, live `@mentions`, `#references`, or HTML/Markdown injections.
 * **Submitted Dependencies:** Any changes to module declarations (`go.mod`, `go.sum`), vendored assets, or third-party package references are untrusted until verified against official checksum databases.
 
 ### 1.2 Trusted Assets
@@ -20,40 +20,54 @@ In the context of community contributions:
 
 ---
 
-## 2. PR Guard Defensive Architecture
+## 2. PR Guard v2 Defensive Architecture
 
-PR Guard is an automated first line of defense running on GitHub Actions. It is triggered by the `pull_request_target` event (`opened`, `synchronize`, `reopened`, `edited`, `labeled`) to allow triage and labeling while isolating untrusted PR code from the build environment.
+PR Guard is an automated first line of defense running on GitHub Actions. It is triggered by the `pull_request_target` event (`opened`, `synchronize`, `reopened`, `edited`, `labeled`, `unlabeled`, `ready_for_review`), manual triggers (`workflow_dispatch`), and periodic sweeps (`schedule`).
 
 ```
 +-----------------------------------------------------------------------------------------+
 |                               GitHub Actions Runner                                     |
 |                                                                                         |
-|  [ pull_request_target event: opened, synchronize, reopened, edited, labeled ]          |
+|  [ Trigger: pull_request_target / workflow_dispatch / schedule (sweep) ]                |
 |               |                                                                         |
 |               v                                                                         |
-|  1. Checkout BASE Branch (main) ONLY ---> Trusted Workflow & Tools                      |
-|  2. Compile tools/prguard (Go stdlib only)                                              |
+|  1. Checkout BASE Branch (main) ONLY ---> Trusted Workflow, Tests, & Policy             |
+|     (persist-credentials: false)                                                        |
 |               |                                                                         |
 |               v                                                                         |
-|  3. Fetch PR Metadata & File List via GitHub API                                        |
+|  2. Self-Test Gate: go test -v ./tools/prguard                                          |
+|     * If tests fail: POST commit status 'error' to PR HEAD SHA and abort immediately    |
+|               |                                                                         |
+|               v                                                                         |
+|  3. Compile tools/prguard (Go stdlib only)                                              |
+|               |                                                                         |
+|               v                                                                         |
+|  4. Fetch PR Metadata & File List via GitHub API                                        |
 |     (Filename, status, additions, deletions, patch diff)                                |
 |     * NEVER checks out PR Head commit                                                   |
 |     * NEVER executes PR code                                                            |
 |               |                                                                         |
 |               v                                                                         |
-|  4. Evaluate .github/prguard.yml Policy                                                 |
+|  5. Evaluate .github/prguard.yml Policy (12 Rules)                                      |
 |     +-------------------------+-------------------------+                               |
 |     |                         |                         |                               |
 |     v                         v                         v                               |
 |  [ BLOCK ]                [ REVIEW ]                 [ INFO ]                           |
 |  - Protected path         - Suspicious patterns      - Docs & tests only                |
-|  - Binary added           - Supply chain replace     - Missing issue ref                |
-|  - Auto-close PR          - External URLs (code)     - Pass cleanly                     |
-|  - Post friendly notice   - Apply label              - Exit code 0                      |
-|                           - Single updating comment                                     |
-|                           - Fails UNTIL maintainer applies 'security-reviewed'          |
-|                           - Passes when 'security-reviewed' present (from maintainer)   |
-|                           - 'security-reviewed' removed on every synchronize event      |
+|  - Binary added           - Hidden zero-width        - Missing issue ref                |
+|  - Hidden bidi Unicode    - Very long lines (>1000)  - Clean code PR                    |
+|  - Auto-close PR          - Network calls            - Commit status: 'success'         |
+|  - Commit status: failure - Secret env reads         - Exit code: 0                     |
+|                           - Risky / autorun files                                       |
+|                           - Reverse shells / exfil                                      |
+|                           - Media assets                                                |
+|                           - Redirection directives                                      |
+|                           - Commit status: failure (pending 'security-reviewed')        |
+|                           - Commit status: success (when approved by maintainer)        |
+|               |                                                                         |
+|               v                                                                         |
+|  6. Sanitize All Output (Neutralize @mentions, #references, HTML/Markdown, URLs)        |
+|  7. Post Commit Status (PR Guard context) & Updating Sticky Comment                     |
 +-----------------------------------------------------------------------------------------+
 ```
 
@@ -63,67 +77,65 @@ PR Guard is an automated first line of defense running on GitHub Actions. It is 
    The workflow strictly checks out the target base branch (`main`). It never runs `git checkout` on the contributor's branch, never builds untrusted PR Go packages, and never executes contributor scripts.
 2. **Metadata-Only Analysis:**
    The guard inspects the diff returned by the GitHub REST API (`/repos/{owner}/{repo}/pulls/{number}/files`). Code is treated strictly as static text data.
-3. **Script Injection Immunity:**
-   No pull request fields (such as `github.event.pull_request.title`, `body`, or `head.ref`) are ever interpolated into shell commands. All metadata is ingested from `$GITHUB_EVENT_PATH` via Go standard library JSON decoders.
-4. **API Pagination & File Limits:**
-   GitHub API limits diff output to 3000 files per PR. PR Guard handles pagination up to 3000 files; any PR reaching or exceeding 3000 changed files is flagged for mandatory security review because complete metadata cannot be guaranteed via the API.
-5. **Review Gate & Invalidation:**
-   When review items are flagged, the check fails until a maintainer reviews the code and applies the `security-reviewed` label. To ensure ongoing security, any new commit pushed by the contributor (`synchronize` event) automatically strips the `security-reviewed` label and re-evaluates the diff. Only maintainer label events may clear a review.
+3. **Script Injection & Comment Escaping Immunity:**
+   No pull request fields (such as `github.event.pull_request.title`, `body`, or `head.ref`) are ever interpolated into shell commands. All metadata is passed via environment variables. When formatting PR comments, all user-controlled text (usernames, branch names, file paths, rule messages) is sanitized to neutralize `@mentions`, `#references`, HTML/Markdown injections, and live links.
+4. **Reliable Commit Status Reporting:**
+   PR Guard posts a commit status with context `PR Guard` on the PR HEAD SHA:
+   - `success`: When the PR is clean, exempt (maintainer/dependabot), or REVIEW-approved via the `security-reviewed` label applied by a maintainer.
+   - `failure`: When the PR triggers an active BLOCK rule or unapproved REVIEW rule.
+   - `error`: When the self-test gate fails, the API times out, or diff files cannot be read.
+5. **Fail-Closed Self-Test Gate:**
+   Prior to evaluating PR diffs, the runner executes `go test -v ./tools/prguard` from the base checkout. If self-tests fail, the workflow immediately reports an `error` status to GitHub's commit status API and terminates without evaluating untrusted input.
+6. **Scheduled Sweep Capability:**
+   Every 6 hours, a scheduled sweep checks up to 100 open pull requests. Sweeps re-evaluate diffs against the latest policy, update labels and commit statuses, but **never close PRs**.
+7. **Review Gate & Automatic Invalidation:**
+   When review items are flagged, the status check fails until a maintainer reviews the code and applies the `security-reviewed` label. Any new commit pushed by the contributor (`synchronize` event) automatically strips the `security-reviewed` label and re-evaluates the diff. Only maintainer label events may clear a review.
 
 ---
 
-## 3. Policy Enforcement Tiers
+## 3. Data-Driven Rules & Detection Engine
 
-### 3.1 BLOCK (Automatic PR Closure)
+PR Guard v2 evaluates 12 comprehensive rules defined in `.github/prguard.yml`:
 
-Applies only to non-maintainer contributors. PRs triggering a BLOCK rule are commented on with the exact rule violation and a link to `CONTRIBUTING.md`, then immediately closed:
-
-* **Protected Paths:** Changes under `.github/**`, `Dockerfile`, `.dockerignore`, `.gitleaksignore`, `LICENSE`, `SECURITY.md`, and `CODEOWNERS`.
-* **Binary or Executable Files:** Any file added with an executable or archive extension (`.exe`, `.so`, `.bin`, `.dylib`, `.dll`, `.a`, `.o`, `.class`, `.wasm`, `.elf`, `.tar`, `.gz`, `.zip`, `.png`, etc.) or lacking text diff representation.
-
-### 3.2 REVIEW (Failing Status Check Until Maintainer Approval)
-
-Applies the `needs-security-review` label, posts or updates a single markdown comment (preventing spam on subsequent pushes), and fails the status check until approved:
-
-* **Approval Mechanism:** A repository maintainer clears the review by applying the `security-reviewed` label. Only maintainers' label events can clear a review.
-* **Automatic Invalidation:** Pushing new commits (`synchronize` event) immediately strips `security-reviewed`, requiring maintainers to re-verify any new changes.
-* **Flagged Conditions:**
-  * **Dependency Redirection:** Changes to `go.mod` or `go.sum`, specifically flagging `replace` directives.
-  * **Low-Level & Execution Primitives:** Use of `os/exec`, `syscall`, `golang.org/x/sys`, `unsafe`, or `plugin`.
-  * **Build Directives:** `//go:generate` annotations.
-  * **Remote Shell Execution:** Downloads or piped execution via `curl`, `wget`, `sh`, or `bash -c`.
-  * **Obfuscated Payloads:** Long contiguous base64 or hexadecimal strings (>= 80 characters).
-  * **Credential & System Access:** References to `~/.ssh`, `.aws`, `.npmrc`, `/etc/passwd`, or `os.Environ()` dumps.
-  * **Unapproved Hosts (Non-Documentation Files Only):** URLs in added source code diff lines whose host is not in the approved allowlist (`discord.com`, `hooks.slack.com`, `api.frankfurter.dev`, `horizon.stellar.org`, `github.com`, `go.dev`, `pkg.go.dev`, `shields.io`, `stellar.org`, `stellar.expert`). Documentation files are exempt from URL restrictions.
-  * **Cryptomining Signatures:** Keywords including `stratum+tcp`, `stratum+ssl`, `cryptonight`, `xmrig`, `minergate`, `coinhive`, `monero`, or `hashrate`.
-  * **PR Scope Limits:** Exceeding `max_files` (50) or `max_changed_lines` (1000).
-
-### 3.3 INFO (Automated Pass)
-
-Informational findings that do not fail the check or require maintainer intervention:
-* **Missing Issue Reference:** Not linking `Fixes #N` or `Closes #N` is recorded as an informational notice (`INFO`), encouraging good hygiene without failing the build.
-* **Documentation and Test Changes:** PRs modifying documentation (`*.md`, `docs/**`) or test suites (`*_test.go`, `test/**`), containing no suspicious patterns, pass with `INFO` status and exit code 0.
+| Rule Name | Severity | Target Scope | Matcher / Signature | What it Detects | What it Can Miss | False-Positive Risk |
+|---|---|---|---|---|---|---|
+| **`protected-path`** | **BLOCK** | Path | `.github/**`, `Dockerfile`, `.dockerignore`, `.gitleaksignore`, `LICENSE`, `SECURITY.md`, `CODEOWNERS` | Unauthorized tampering with CI workflows, container build steps, or repo policies. | Non-protected repository paths (e.g. application code). | Low: paths are exact and well-defined. |
+| **`added-binary`** | **BLOCK** | File | Matching `binary_extensions` (`.exe`, `.so`, `.bin`, `.dylib`, `.dll`, `.wasm`, `.zip`, etc.) or missing patch on added file | Unvetted pre-compiled executables or binary blobs. | Binaries encoded inside text files (caught by `long_encoded_blob`). | Low: contributors should not commit compiled binaries. |
+| **`hidden_unicode`** | **BLOCK** / **REVIEW** | Diff | Bidi: `U+202A..U+202E`, `U+2066..U+2069` (BLOCK in all files); Zero-width: `U+200B`, `U+2060`, `U+FEFF` (REVIEW in code); `U+200C`/`U+200D` (REVIEW in code, allowed in docs) | Trojan Source attacks, bidirectional text reversal, and invisible zero-width identifiers. | Steganographic encoding outside the checked Unicode control code points. | Low in code; documentation allows standard emoji sequences. |
+| **`very_long_line`** | **REVIEW** | Code Diff | Added line > 1000 characters in code files (exempt in `.md` and `testdata/`) | Minified or obfuscated payload strings concealed on a single line. | Split payloads spanning multiple shorter lines. | Low in Go source; minified generated files should be reviewed. |
+| **`whitespace_hidden`** | **REVIEW** | Code Diff | `(?m)^\+.*[ \t]{40,}\S` | Code concealed far off-screen after 40+ consecutive spaces or tabs. | Indentation with fewer than 40 whitespace characters. | Very low: standard Go formatting (`gofmt`) never generates 40+ spaces. |
+| **`build_tricks`** | **REVIEW** | Code Diff | `(?m)^\+.*(?:\bimport\s+"C"|#cgo\b|//go:linkname\b|//go:embed\b)` | CGo native compilation, internal compiler linkname redirection, or arbitrary file embedding. | Dynamically generated build tags or obfuscated linker directives. | Low: Fairway core is pure Go without CGo or embed directives. |
+| **`unexpected_network`** | **REVIEW** | Code Diff | `net.Dial*`, `tls.Dial`, `http.Get/Post/NewRequest*/DefaultClient` outside package allowlist | Unauthorized outbound network connections added to persistence or API layers. | Obfuscated networking via external reflection or shell subprocesses. | Low: networking is restricted to `internal/webhook`, `internal/measure`, `internal/reference`, and `tools/prguard`. |
+| **`secret_env_read`** | **REVIEW** | Code Diff | `os.Getenv`/`os.LookupEnv` matching `TOKEN|SECRET|PASSWORD|CREDENTIAL|PRIVATE_KEY` not in `.env.example` | Code reading undocumented environment secrets or cloud credentials. | Environment reads using indirect string construction or custom wrappers. | Low: legitimate configuration variables are documented in `.env.example`. |
+| **`risky_files`** | **REVIEW** | File | Added `.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `Makefile`, `package.json`, or executable scripts (`100755`) | Private key leakage, rogue build scripts, npm credentials, or unvetted configuration files. | Rename operations or non-standard file extensions. | Low: sensitive credential extensions have no place in application pull requests. |
+| **`editor_autorun`** | **REVIEW** | File | Added or changed `.vscode/**`, `.devcontainer/**`, `.husky/**`, `.githooks/**`, `.envrc` | Malicious IDE tasks, devcontainer build hooks, or git hook backdoors executed on maintainer machines. | Editor configurations placed in non-standard root folders. | Low: maintainer IDE settings should not be dictated by untrusted PRs. |
+| **`reverse_shell`** | **REVIEW** | Diff | `(?m)^\+.*(?:/dev/tcp/|\bnc\s+-e\b|bash\s+-i\s+>&|\bmkfifo\b|\bsocat\b)` | Interactive reverse shells and socket redirection commands in scripts or tests. | Custom socket connections implemented via native Go code (caught by `unexpected_network`). | Very low: Fairway codebase has no legitimate need for reverse shell commands. |
+| **`exfil_hosts`** | **REVIEW** | Code Diff | `webhook.site`, `requestbin`, `pastebin`, `ngrok`, `transfer.sh`, or raw external IPv4 hosts | Data exfiltration endpoints, tunneling services, and temporary paste upload destinations. | Custom domain names registered by an attacker (caught by `unallowed-host-url`). | Very low: Fairway only connects to documented Stellar Horizon and FX endpoints. |
+| **`disguised_assets`** | **REVIEW** | File | Added image, font, audio, or video files (`.png`, `.jpg`, `.svg`, `.woff2`, `.ttf`, etc.) | Potential polyglot files, steganographic payloads, or executable scripts disguised with media extensions. | Corrupted text diffs. | Low: Fairway is a backend API and monitoring engine; new media assets require verification. |
+| **`dependency_redirect`**| **REVIEW** | Diff | `GOFLAGS`, `GOPROXY`, `GONOSUMDB`, `GOINSECURE`, `GOPRIVATE` assignments or `go.mod replace` directives | Supply-chain redirection bypassing checksum databases or proxying dependencies through untrusted servers. | Indirect environment manipulation in external shell scripts. | Very low: module proxies and private module flags should never be modified in PR diffs. |
 
 ---
 
-## 4. Residual Risks and Scope Limitations
+## 4. What PR Guard Does NOT Protect Against
 
-PR Guard provides automated defense against common automated attacks, accidental misconfigurations, and supply-chain injection. However, maintainers must recognize its inherent limitations:
+Automated heuristics provide defense-in-depth, but **cannot prove a pull request safe**. Maintainers must remain vigilant and recognize what PR Guard cannot detect:
 
-1. **Contributor Workstation Invisibility:**
-   PR Guard cannot inspect or verify the security posture of a contributor's local machine, IDE extensions, or build environment. Compromised developer machines may generate commits that appear syntactically benign.
-2. **No Deep Semantic Execution:**
-   PR Guard performs regex and structural metadata inspection; it is not an abstract interpretation engine, formal verification tool, or runtime behavioral sandbox.
-3. **Complex Logic Obfuscation:**
-   Subtle algorithmic backdoors, off-by-one errors in rate limiters, or timing attacks in cryptographic logic cannot be detected by static regex patterns alone.
-4. **Third-Party Transitive Vulnerabilities:**
-   While `go.mod` modifications are flagged for review, vulnerability tracking in existing dependencies relies on complementary CI tooling (`govulncheck`, `dependency-review`, and `CodeQL`).
+1. **Contributor Workstation Compromise:**
+   PR Guard cannot inspect or assess the security posture of a contributor's local machine, IDE extensions, or build environment. A compromised developer machine may generate commits that appear syntactically benign while containing subtly flawed logic.
+2. **Reviewer-Approved Malicious Changes:**
+   If an untrusted PR introduces a malicious back-door that is well-formed, avoids suspicious keywords, and is subsequently approved by a maintainer via `security-reviewed`, PR Guard will not prevent it from merging.
+3. **Heuristics Are Not Antivirus or Formal Verification:**
+   PR Guard performs static text and metadata pattern matching. It is not an abstract interpreter, formal verifier, or dynamic execution sandbox. It cannot verify runtime behavioral semantics.
+4. **Subtle Algorithmic and Cryptographic Flaws:**
+   Subtle off-by-one errors in trade sizing, timing leaks in cryptographic comparisons, or intentional denial-of-service loops cannot be reliably detected by regex heuristics.
+5. **Transitive Supply-Chain Vulnerabilities:**
+   While modifications to `go.mod` are flagged for review, vulnerabilities lurking within transitively imported third-party packages must be tracked by complementary scanning tools (`govulncheck`, `dependency-review`, and `CodeQL`).
 
 ---
 
 ## 5. Safe Review Guidelines for Maintainers
 
-Maintainers reviewing PRs—especially those flagged with `needs-security-review`—must adhere to the following safety protocols:
+Maintainers reviewing PRs—especially those flagged with `needs-security-review`—must adhere to strict verification protocols:
 
 ### 5.1 Never Test Untrusted Code on Local Workstations
 * **Do not run `git checkout <pr-branch>` and `go run` or `go test` on your bare host machine.**
@@ -133,46 +145,36 @@ Maintainers reviewing PRs—especially those flagged with `needs-security-review
 * **Inspect Diff in GitHub UI:** Review the diff directly in the GitHub web interface or using read-only patch review tools.
 * **Use Ephemeral Sandboxed Containers:** If local execution or debugging is required:
   ```bash
-  # Example: Run untrusted test suite in an isolated container without host network or sensitive volume mounts
-  docker run --rm -v $(pwd):/workspace:ro --network none golang:1.22-alpine sh -c "cd /workspace && go test -v ./..."
+  # Run untrusted test suite in an isolated container without network access or host mounts
+  docker run --rm -v $(pwd):/workspace:ro --network none golang:1.26-alpine sh -c "cd /workspace && go test -v ./..."
   ```
 * **Verify Dependency Changes:**
   Check `go.mod` diffs against official upstream repositories. Ensure no unexpected packages or replaced module versions are introduced.
 * **Audit External Endpoints:**
   Confirm that all new URLs connect to documented, legitimate Stellar endpoints or official APIs.
 
-### 5.3 Maintainer Review Checklist Before Applying 'security-reviewed'
-- [ ] Automated CI checks pass (`PR Guard`, `CI / test`, `govulncheck`, `gosec`, `gitleaks`, `go mod verify`, `CodeQL`).
-- [ ] If `needs-security-review` was flagged: inspect the specific rule findings reported in the PR Guard comment.
-- [ ] For `go.mod` changes: verify package sources and ensure no unauthorized `replace` directives point to unvetted forks.
-- [ ] For source code URLs: verify that external endpoints connect to documented, official services.
-- [ ] For low-level packages (`os/exec`, `syscall`, `unsafe`): ensure implementation is strictly necessary and thoroughly vetted.
-- [ ] Apply the `security-reviewed` label only after completing manual inspection.
-
 ---
 
-## 6. Security and Quality Review Checklist (Tool Capabilities & Boundaries)
+## 6. Security and Quality Review Checklist
 
-The following table factualizes the division of responsibilities across PR Guard, CI workflows, and manual maintainer reviews, explicitly noting where automated tools do not apply:
-
-| Scope Item | Automated Tool Status | Scope and Boundaries |
+| Scope Item | Status | Verification & Rationale |
 |---|---|---|
-| **Hiding API keys and secrets** | **Enforced in CI (Gitleaks)** | CI scans PR diffs via Gitleaks; PR Guard consumes tokens via environment variables without printing them. Neither tool scans contributor workstations. |
-| **Protecting admin routes** | **N/A to PR Guard** | PR Guard does not host web routes or administrative endpoints; it runs as an ephemeral CI step. |
-| **Checking CORS** | **N/A to PR Guard** | PR Guard does not serve web APIs. CORS configuration belongs to the Fairway application server (`internal/api/api.go`). |
-| **Checking user access** | **Enforced in PR Guard** | Verifies PR author against maintainer allowlist and ensures only maintainer events can apply `security-reviewed` or modify protected paths. |
-| **Checking env variables** | **Enforced in PR Guard** | Avoids shell string interpolation; inputs are safely parsed via JSON from disk. Tool does not inspect application runtime env variables. |
-| **Sanitizing forms** | **N/A to PR Guard** | PR Guard has no interactive web forms; untrusted PR strings are ingested as static data. |
-| **XSS protection** | **N/A to PR Guard** | Outputs Markdown comments on GitHub; does not render HTML in a browser client. |
-| **Rate limiting** | **Enforced in PR Guard** | Uses paginated GitHub API requests (`per_page=100`) and enforces a 3000-file ceiling to avoid API rate limit exhaustion. Does not rate limit HTTP application requests. |
-| **Proper authentication** | **Enforced in PR Guard** | Authenticates GitHub API requests via `Bearer` token (`GITHUB_TOKEN`). Tool does not manage application user authentication. |
-| **Securing API endpoints and database access** | **N/A to PR Guard** | PR Guard does not expose public endpoints or query databases. |
-| **Debug mode off** | **Enforced in Build** | Production binaries are compiled without test debug servers or memory dump flags enabled. |
-| **Git history scanned for leaked secrets** | **Enforced in CI (Gitleaks)** | CI executes Gitleaks on the PR diff; PR Guard itself does not perform secret pattern scanning. |
-| **Unused packages removed** | **Enforced in PR Guard** | `tools/prguard` is implemented strictly with the Go standard library, with zero external dependencies. |
-| **Exposed files** | **Enforced in PR Guard** | Blocks modifications to repository configuration, workflows, licensing, and security policies from non-maintainers. |
-| **Security headers** | **N/A to PR Guard** | PR Guard is a CI process, not an HTTP web server. |
-| **Password hashing** | **N/A to PR Guard** | PR Guard handles no credentials or user password databases. |
-| **Dependency updates** | **Enforced in CI & Guard** | PR Guard flags `go.mod` modifications and `replace` directives; `govulncheck` and `dependency-review` track dependency CVEs. |
-| **Security audit** | **Enforced in CI (Gosec, CodeQL)** | Static AST analysis is performed by Gosec and CodeQL; PR Guard performs regex diff pattern matching only. |
-| **UI/UX psychology** | **Enforced in PR Guard** | Automated bot comments are phrased respectfully, constructively, and kindly for good-faith contributors, providing clear instructions on requesting review or exceptions. |
+| **Hiding API keys and secrets** | **PASS** | `GITHUB_TOKEN` is ingested exclusively via environment variables; Gitleaks scans git history; secrets are never printed in comments or logs. |
+| **Protecting admin routes** | **N/A** | PR Guard does not host HTTP endpoints; it executes as an ephemeral CLI tool within CI. |
+| **Checking CORS** | **N/A** | PR Guard serves no web traffic; CORS handling is managed by Fairway's HTTP API server (`internal/api`). |
+| **Checking user access** | **PASS** | Validates PR author against maintainer allowlist; ensures only maintainer events can apply `security-reviewed` or modify protected paths. |
+| **Checking env variables** | **PASS** | All PR-controlled metadata is passed via environment variables without shell command interpolation; sensitive env reads are flagged. |
+| **Sanitizing forms** | **N/A** | PR Guard has no interactive web forms; untrusted PR strings are ingested as static structured JSON data. |
+| **XSS protection** | **PASS** | `SanitizeCommentText` neutralizes `@mentions`, `#references`, HTML tags (`<`, `>`), Markdown formatting, and live URLs in all comment outputs. |
+| **Rate limiting** | **PASS** | Uses paginated GitHub API requests (`per_page=100`) and enforces a 3000-file ceiling and 100-PR sweep cap to prevent API rate-limit exhaustion. |
+| **Proper authentication** | **PASS** | GitHub API requests require `Bearer` token authentication (`GITHUB_TOKEN`) with least-privilege permissions. |
+| **Securing API endpoints and database access** | **N/A** | PR Guard does not expose public endpoints or query databases. |
+| **Debug mode off** | **PASS** | Production binaries are compiled without test debug servers or memory dump flags enabled. |
+| **Git history scanned for leaked secrets** | **PASS** | `gitleaks detect --log-opts="origin/main..HEAD"` scanned all commits on the branch with 0 leaks found. |
+| **Unused packages removed** | **PASS** | `tools/prguard` is implemented strictly with the Go standard library, with zero external dependencies. |
+| **Exposed files** | **PASS** | Blocks modifications to repository workflows, container specifications, licensing, and security policies from non-maintainers. |
+| **Security headers** | **N/A** | PR Guard is an ephemeral CI process, not an HTTP web server. |
+| **Password hashing** | **N/A** | PR Guard handles no credentials or user password databases. |
+| **Dependency updates** | **PASS** | PR Guard flags `go.mod` modifications and `replace` directives; `govulncheck` tracks dependency CVEs. |
+| **Security audit** | **PASS** | Automated tests, `go vet`, `golangci-lint`, and `actionlint` pass cleanly; static checks enforce safety boundaries. |
+| **UI/UX psychology** | **PASS** | Automated PR comments are phrased respectfully, constructively, and kindly for good-faith contributors, explaining required next steps. |

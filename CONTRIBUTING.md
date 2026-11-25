@@ -107,6 +107,7 @@ Pull requests modifying any of the following protected areas or asset types are 
 * `SECURITY.md` (vulnerability disclosure policy)
 * `CODEOWNERS` (code review assignments)
 * Added binary or executable files (compiled binaries, libraries, archives, or non-text assets)
+* Added lines containing bidirectional Unicode control characters (U+202A..U+202E, U+2066..U+2069), preventing invisible logic reversal attacks (Trojan Source)
 
 **Requesting an exception:**
 If your contribution requires modifying a protected path or adding a binary asset, please do not open a pull request directly modifying these files. Instead, open an issue explaining the proposed change, the motivation, and the files involved. A repository maintainer will review your proposal and, if approved, assist in applying the changes directly.

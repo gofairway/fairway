@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.0] - Unreleased
 
 ### Security
+- Hardened PR Guard (v2) with 12 defensive detectors, commit status reporting on PR HEAD SHA (`success`, `failure`, `error`), fail-closed self-test gate, safe comment escaping neutralizing mentions/references/markdown/HTML, and scheduled sweep mode (2026-11-25).
 - Updated Go toolchain to Go 1.26.11 in `go.mod` and Dockerfile builder (`golang:1.26-alpine`) to resolve 19 standard library vulnerabilities identified by `govulncheck` (2026-11-19).
 - Updated production runtime container image to supported `alpine:3.24` (2026-11-19).
 - Replaced `gitleaks-action` with verified standalone pinned `gitleaks` binary (v8.30.1) validating against published SHA256 checksums, eliminating organization licensing requirements and secrets in CI (2026-11-19).
