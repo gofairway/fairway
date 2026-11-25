@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -47,7 +48,7 @@ func main() {
 		filesPath       string
 		eventPath       string
 		repoName        string
-		prNumber        int
+		prNumberRaw     string
 		headSHA         string
 		githubToken     string
 		authorOverride  string
@@ -65,7 +66,7 @@ func main() {
 	flag.StringVar(&filesPath, "files", "", "Path to PR files JSON fixture or pre-fetched files")
 	flag.StringVar(&eventPath, "event", "", "Path to GitHub event JSON file")
 	flag.StringVar(&repoName, "repo", os.Getenv("GITHUB_REPOSITORY"), "GitHub repository (owner/repo)")
-	flag.IntVar(&prNumber, "pr-number", 0, "Pull request number")
+	flag.StringVar(&prNumberRaw, "pr-number", os.Getenv("PR_NUMBER"), "Pull request number (numeric)")
 	flag.StringVar(&headSHA, "head-sha", os.Getenv("PR_HEAD_SHA"), "PR HEAD commit SHA for commit status reporting")
 	flag.StringVar(&githubToken, "token", "", "GitHub access token (optional override; default reads GITHUB_TOKEN env var)")
 	flag.StringVar(&authorOverride, "author", "", "Override PR author login")
@@ -78,6 +79,16 @@ func main() {
 	flag.BoolVar(&sweep, "sweep", false, "Sweep open PRs (cap 100), updating statuses and labels without closing")
 	flag.StringVar(&contributingURL, "contributing-url", "https://github.com/gofairway/fairway/blob/main/CONTRIBUTING.md#protected-paths-and-automated-checks", "URL to contributing section")
 	flag.Parse()
+
+	var prNumber int
+	if prNumberRaw != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(prNumberRaw))
+		if err != nil || n <= 0 {
+			fmt.Fprintf(os.Stderr, "Error: invalid PR number %q: must be a positive integer\n", prNumberRaw)
+			os.Exit(2)
+		}
+		prNumber = n
+	}
 
 	githubToken = ResolveToken(githubToken)
 
@@ -223,6 +234,48 @@ func main() {
 	}
 	if bodyOverride != "" {
 		pr.Body = bodyOverride
+	}
+
+	// For workflow_dispatch or manual runs where event payload has no pull_request or head SHA is missing:
+	// fetch PR metadata and head SHA from GitHub API.
+	if pr.Number > 0 && pr.HeadSHA == "" && githubToken != "" && repoName != "" {
+		parts := strings.Split(repoName, "/")
+		if len(parts) == 2 {
+			owner, repo := parts[0], parts[1]
+			client := NewGitHubClient("", githubToken)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			fetchedPR, err := client.FetchPR(ctx, owner, repo, pr.Number)
+			cancel()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error fetching PR #%d metadata from GitHub API: %v\n", pr.Number, err)
+				os.Exit(2)
+			}
+			if pr.Title == "" {
+				pr.Title = fetchedPR.Title
+			}
+			if pr.Body == "" {
+				pr.Body = fetchedPR.Body
+			}
+			if pr.Author == "" {
+				pr.Author = fetchedPR.Author
+			}
+			if pr.Sender == "" {
+				pr.Sender = fetchedPR.Author
+			}
+			pr.HeadSHA = fetchedPR.HeadSHA
+			if len(pr.Labels) == 0 {
+				pr.Labels = fetchedPR.Labels
+			}
+			if pr.ChangedFiles == 0 {
+				pr.ChangedFiles = fetchedPR.ChangedFiles
+			}
+			if pr.Additions == 0 {
+				pr.Additions = fetchedPR.Additions
+			}
+			if pr.Deletions == 0 {
+				pr.Deletions = fetchedPR.Deletions
+			}
+		}
 	}
 
 	// The workflow MUST remove "security-reviewed" on every synchronize event

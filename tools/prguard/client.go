@@ -305,10 +305,13 @@ func (c *GitHubClient) PostCommitStatus(ctx context.Context, owner, repo, sha, s
 }
 
 type githubPRAPIResponse struct {
-	Number int    `json:"number"`
-	Title  string `json:"title"`
-	Body   string `json:"body"`
-	User   struct {
+	Number       int    `json:"number"`
+	Title        string `json:"title"`
+	Body         string `json:"body"`
+	ChangedFiles int    `json:"changed_files"`
+	Additions    int    `json:"additions"`
+	Deletions    int    `json:"deletions"`
+	User         struct {
 		Login string `json:"login"`
 	} `json:"user"`
 	Head struct {
@@ -363,11 +366,14 @@ func (c *GitHubClient) ListOpenPRs(ctx context.Context, owner, repo string, limi
 
 		for _, p := range prs {
 			meta := PRMetadata{
-				Number:  p.Number,
-				Title:   p.Title,
-				Body:    p.Body,
-				Author:  p.User.Login,
-				HeadSHA: p.Head.SHA,
+				Number:       p.Number,
+				Title:        p.Title,
+				Body:         p.Body,
+				Author:       p.User.Login,
+				HeadSHA:      p.Head.SHA,
+				ChangedFiles: p.ChangedFiles,
+				Additions:    p.Additions,
+				Deletions:    p.Deletions,
 			}
 			for _, l := range p.Labels {
 				meta.Labels = append(meta.Labels, l.Name)
@@ -413,11 +419,14 @@ func (c *GitHubClient) FetchPR(ctx context.Context, owner, repo string, prNumber
 	}
 
 	meta := &PRMetadata{
-		Number:  p.Number,
-		Title:   p.Title,
-		Body:    p.Body,
-		Author:  p.User.Login,
-		HeadSHA: p.Head.SHA,
+		Number:       p.Number,
+		Title:        p.Title,
+		Body:         p.Body,
+		Author:       p.User.Login,
+		HeadSHA:      p.Head.SHA,
+		ChangedFiles: p.ChangedFiles,
+		Additions:    p.Additions,
+		Deletions:    p.Deletions,
 	}
 	for _, l := range p.Labels {
 		meta.Labels = append(meta.Labels, l.Name)
