@@ -48,7 +48,7 @@ PR Guard is an automated first line of defense running on GitHub Actions. It is 
 |     * NEVER executes PR code                                                            |
 |               |                                                                         |
 |               v                                                                         |
-|  5. Evaluate .github/prguard.yml Policy (12 Rules)                                      |
+|  5. Evaluate .github/prguard.yml Policy (Detectors & Rules)                            |
 |     +-------------------------+-------------------------+                               |
 |     |                         |                         |                               |
 |     v                         v                         v                               |
@@ -95,7 +95,7 @@ PR Guard is an automated first line of defense running on GitHub Actions. It is 
 
 ## 3. Data-Driven Rules & Detection Engine
 
-PR Guard v2 evaluates 12 comprehensive rules defined in `.github/prguard.yml`:
+PR Guard v2 evaluates comprehensive policy rules and detectors defined in `.github/prguard.yml`:
 
 | Rule Name | Severity | Target Scope | Matcher / Signature | What it Detects | What it Can Miss | False-Positive Risk |
 |---|---|---|---|---|---|---|
@@ -166,10 +166,10 @@ Maintainers reviewing PRs—especially those flagged with `needs-security-review
 | **Checking env variables** | **PASS** | All PR-controlled metadata is passed via environment variables without shell command interpolation; sensitive env reads are flagged. |
 | **Sanitizing forms** | **N/A** | PR Guard has no interactive web forms; untrusted PR strings are ingested as static structured JSON data. |
 | **XSS protection** | **PASS** | `SanitizeCommentText` neutralizes `@mentions`, `#references`, HTML tags (`<`, `>`), Markdown formatting, and live URLs in all comment outputs. |
-| **Rate limiting** | **PASS** | Uses paginated GitHub API requests (`per_page=100`) and enforces a 3000-file ceiling and 100-PR sweep cap to prevent API rate-limit exhaustion. |
+| **Rate limiting** | **N/A** | PR Guard does not host an HTTP server or rate limit incoming client requests; it executes as an ephemeral CLI tool within CI. Outbound GitHub API calls use pagination (`per_page=100`) and enforce a 3000-file ceiling and 100-PR sweep cap. |
 | **Proper authentication** | **PASS** | GitHub API requests require `Bearer` token authentication (`GITHUB_TOKEN`) with least-privilege permissions. |
 | **Securing API endpoints and database access** | **N/A** | PR Guard does not expose public endpoints or query databases. |
-| **Debug mode off** | **PASS** | Production binaries are compiled without test debug servers or memory dump flags enabled. |
+| **Debug mode off** | **N/A** | PR Guard is an ephemeral command-line utility with no web server, framework debug mode, or exposed pprof endpoints. |
 | **Git history scanned for leaked secrets** | **PASS** | `gitleaks detect --log-opts="origin/main..HEAD"` scanned all commits on the branch with 0 leaks found. |
 | **Unused packages removed** | **PASS** | `tools/prguard` is implemented strictly with the Go standard library, with zero external dependencies. |
 | **Exposed files** | **PASS** | Blocks modifications to repository workflows, container specifications, licensing, and security policies from non-maintainers. |
