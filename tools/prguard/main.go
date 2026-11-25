@@ -29,6 +29,9 @@ type githubEventPayload struct {
 		User         struct {
 			Login string `json:"login"`
 		} `json:"user"`
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
 		Labels []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
@@ -45,6 +48,7 @@ func main() {
 		eventPath       string
 		repoName        string
 		prNumber        int
+		headSHA         string
 		githubToken     string
 		authorOverride  string
 		titleOverride   string
@@ -53,6 +57,7 @@ func main() {
 		commentOutPath  string
 		applyActions    bool
 		exitCode        bool
+		sweep           bool
 		contributingURL string
 	)
 
@@ -61,14 +66,16 @@ func main() {
 	flag.StringVar(&eventPath, "event", "", "Path to GitHub event JSON file")
 	flag.StringVar(&repoName, "repo", os.Getenv("GITHUB_REPOSITORY"), "GitHub repository (owner/repo)")
 	flag.IntVar(&prNumber, "pr-number", 0, "Pull request number")
+	flag.StringVar(&headSHA, "head-sha", os.Getenv("PR_HEAD_SHA"), "PR HEAD commit SHA for commit status reporting")
 	flag.StringVar(&githubToken, "token", "", "GitHub access token (optional override; default reads GITHUB_TOKEN env var)")
 	flag.StringVar(&authorOverride, "author", "", "Override PR author login")
 	flag.StringVar(&titleOverride, "title", "", "Override PR title")
 	flag.StringVar(&bodyOverride, "body", "", "Override PR body")
 	flag.StringVar(&outputPath, "output", "", "Optional path to write structured result JSON")
 	flag.StringVar(&commentOutPath, "comment-out", "", "Optional path to write formatted comment markdown")
-	flag.BoolVar(&applyActions, "apply", false, "Apply GitHub API actions (comment, label, close)")
+	flag.BoolVar(&applyActions, "apply", false, "Apply GitHub API actions (comment, label, status, close)")
 	flag.BoolVar(&exitCode, "exit-code", true, "Exit with non-zero code on BLOCK or REVIEW")
+	flag.BoolVar(&sweep, "sweep", false, "Sweep open PRs (cap 100), updating statuses and labels without closing")
 	flag.StringVar(&contributingURL, "contributing-url", "https://github.com/gofairway/fairway/blob/main/CONTRIBUTING.md#protected-paths-and-automated-checks", "URL to contributing section")
 	flag.Parse()
 
@@ -81,7 +88,95 @@ func main() {
 		os.Exit(2)
 	}
 
-	// 2. Parse PR Metadata
+	// 2. Handle Sweep Mode if requested or when triggered on open PRs
+	if sweep {
+		if githubToken == "" || repoName == "" {
+			fmt.Fprintln(os.Stderr, "Error: sweep mode requires GITHUB_TOKEN and GITHUB_REPOSITORY")
+			os.Exit(2)
+		}
+		parts := strings.Split(repoName, "/")
+		if len(parts) != 2 {
+			fmt.Fprintf(os.Stderr, "Invalid repository name %q, expected 'owner/repo'\n", repoName)
+			os.Exit(2)
+		}
+		owner, repo := parts[0], parts[1]
+		client := NewGitHubClient("", githubToken)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+
+		openPRs, err := client.ListOpenPRs(ctx, owner, repo, 100)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error listing open PRs for sweep: %v\n", err)
+			os.Exit(2)
+		}
+
+		fmt.Printf("PR Guard Sweep: evaluating %d open pull requests\n", len(openPRs))
+		for _, openPR := range openPRs {
+			prFiles, err := client.FetchPRFiles(ctx, owner, repo, openPR.Number)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to fetch files for PR #%d: %v\n", openPR.Number, err)
+				if openPR.HeadSHA != "" {
+					_ = client.PostCommitStatus(ctx, owner, repo, openPR.HeadSHA, "error", "PR Guard: failed to read PR files", "")
+				}
+				continue
+			}
+
+			res := Evaluate(policy, openPR, prFiles)
+
+			// Determine commit status state & description
+			var sState, sDesc string
+			switch res.Action {
+			case ActionBlock:
+				sState = "failure"
+				sDesc = "PR Guard: blocked due to restricted file modifications"
+				if len(res.Reasons) > 0 {
+					sDesc = "PR Guard Blocked: " + res.Reasons[0]
+				}
+			case ActionReview:
+				if res.Approved {
+					sState = "success"
+					sDesc = "PR Guard: security review approved by maintainer"
+				} else {
+					sState = "failure"
+					sDesc = "PR Guard: security review required before merging"
+					if len(res.Reasons) > 0 {
+						sDesc = "PR Guard Review: " + res.Reasons[0]
+					}
+				}
+			case ActionInfo:
+				sState = "success"
+				sDesc = "PR Guard: all automated checks passed"
+			}
+
+			// Post commit status
+			if openPR.HeadSHA != "" {
+				if err := client.PostCommitStatus(ctx, owner, repo, openPR.HeadSHA, sState, sDesc, ""); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed to post commit status on PR #%d: %v\n", openPR.Number, err)
+				}
+			}
+
+			// Post or update comment
+			cText := FormatComment(res, openPR, contributingURL)
+			_ = client.PostOrUpdateComment(ctx, owner, repo, openPR.Number, cText)
+
+			// Update labels (Sweeps ONLY post statuses and labels; sweeps must NEVER close a PR)
+			if res.Action == ActionReview {
+				if res.Approved {
+					_ = client.RemoveLabel(ctx, owner, repo, openPR.Number, "needs-security-review")
+				} else {
+					_ = client.ApplyLabel(ctx, owner, repo, openPR.Number, "needs-security-review")
+				}
+			} else if res.Action == ActionBlock {
+				// Mark as needs-security-review without closing PR
+				_ = client.ApplyLabel(ctx, owner, repo, openPR.Number, "needs-security-review")
+			}
+		}
+
+		fmt.Println("PR Guard Sweep finished successfully.")
+		return
+	}
+
+	// 3. Parse PR Metadata
 	var pr PRMetadata
 	if eventPath != "" {
 		eventData, err := os.ReadFile(filepath.Clean(eventPath)) // #nosec G304 - GitHub event file path from environment
@@ -101,6 +196,7 @@ func main() {
 			pr.ChangedFiles = payload.PullRequest.ChangedFiles
 			pr.Additions = payload.PullRequest.Additions
 			pr.Deletions = payload.PullRequest.Deletions
+			pr.HeadSHA = payload.PullRequest.Head.SHA
 			for _, lbl := range payload.PullRequest.Labels {
 				pr.Labels = append(pr.Labels, lbl.Name)
 			}
@@ -115,6 +211,9 @@ func main() {
 
 	if prNumber > 0 {
 		pr.Number = prNumber
+	}
+	if headSHA != "" {
+		pr.HeadSHA = headSHA
 	}
 	if authorOverride != "" {
 		pr.Author = authorOverride
@@ -177,7 +276,7 @@ func main() {
 		pr.Labels = filtered
 	}
 
-	// 3. Obtain PR Files
+	// 4. Obtain PR Files
 	var files []PRFile
 	if filesPath != "" {
 		filesData, err := os.ReadFile(filepath.Clean(filesPath)) // #nosec G304 - local fixture path specified via CLI
@@ -201,6 +300,9 @@ func main() {
 		fetchedFiles, err := client.FetchPRFiles(ctx, parts[0], parts[1], pr.Number)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error fetching PR files from GitHub API: %v\n", err)
+			if applyActions && pr.HeadSHA != "" {
+				_ = client.PostCommitStatus(ctx, parts[0], parts[1], pr.HeadSHA, "error", "PR Guard: failed to fetch PR files from GitHub API", "")
+			}
 			os.Exit(2)
 		}
 		files = fetchedFiles
@@ -209,7 +311,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	// 4. Run Guard Evaluation
+	// 5. Run Guard Evaluation
 	result := Evaluate(policy, pr, files)
 
 	// Format output JSON
@@ -237,7 +339,7 @@ func main() {
 		}
 	}
 
-	// 5. Apply GitHub Actions if requested
+	// 6. Apply GitHub Actions if requested
 	if applyActions && githubToken != "" && repoName != "" && pr.Number > 0 {
 		parts := strings.Split(repoName, "/")
 		if len(parts) == 2 {
@@ -246,8 +348,18 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
 			defer cancel()
 
+			// Determine commit status outcome
+			var statusState string
+			var statusDesc string
+
 			switch result.Action {
 			case ActionBlock:
+				statusState = "failure"
+				statusDesc = "PR Guard: blocked due to restricted file modifications"
+				if len(result.Reasons) > 0 {
+					statusDesc = "PR Guard Blocked: " + result.Reasons[0]
+				}
+
 				// Post comment and close PR
 				if err := client.PostOrUpdateComment(ctx, owner, repo, pr.Number, commentText); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to post comment: %v\n", err)
@@ -258,12 +370,21 @@ func main() {
 
 			case ActionReview:
 				if result.Approved {
+					statusState = "success"
+					statusDesc = "PR Guard: security review approved by maintainer"
+
 					// Review approved: update comment and clear needs-security-review label
 					if err := client.PostOrUpdateComment(ctx, owner, repo, pr.Number, commentText); err != nil {
 						fmt.Fprintf(os.Stderr, "Warning: failed to post/update comment: %v\n", err)
 					}
 					_ = client.RemoveLabel(ctx, owner, repo, pr.Number, "needs-security-review")
 				} else {
+					statusState = "failure"
+					statusDesc = "PR Guard: security review required before merging"
+					if len(result.Reasons) > 0 {
+						statusDesc = "PR Guard Review: " + result.Reasons[0]
+					}
+
 					// Review pending: post one updating comment and apply needs-security-review label
 					if err := client.PostOrUpdateComment(ctx, owner, repo, pr.Number, commentText); err != nil {
 						fmt.Fprintf(os.Stderr, "Warning: failed to post/update comment: %v\n", err)
@@ -274,12 +395,20 @@ func main() {
 				}
 
 			case ActionInfo:
-				// Do nothing on INFO as specified in requirement
+				statusState = "success"
+				statusDesc = "PR Guard: all automated checks passed"
+			}
+
+			// Post commit status on PR head SHA
+			if pr.HeadSHA != "" {
+				if err := client.PostCommitStatus(ctx, owner, repo, pr.HeadSHA, statusState, statusDesc, ""); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: failed to post commit status on %s: %v\n", pr.HeadSHA, err)
+				}
 			}
 		}
 	}
 
-	// 6. Exit code
+	// 7. Exit code
 	if exitCode && (result.Action == ActionBlock || (result.Action == ActionReview && !result.Approved)) {
 		os.Exit(1)
 	}
