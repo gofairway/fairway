@@ -315,6 +315,9 @@ func Evaluate(policy *Policy, pr PRMetadata, files []PRFile) Result {
 
 			// Data-driven suspicious patterns
 			for _, cp := range policy.compiledPatterns {
+				if cp.pattern.Name == "secret_env_read" {
+					continue // Handled via dedicated allowlist evaluation above
+				}
 				// Respect file_scope if specified
 				if cp.pattern.FileScope == "code" && !isCode {
 					continue

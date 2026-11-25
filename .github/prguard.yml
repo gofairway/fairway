@@ -204,6 +204,12 @@ suspicious_patterns:
     file_scope: "code"
     notes: "CGo compilation, symbol linkname redirection, or embed compiler directives."
 
+  - name: "secret_env_read"
+    regex: "(?i)(?m)^\\+.*(?:os\\.Getenv|os\\.LookupEnv)\\(\\s*\"[^\"]*(?:TOKEN|SECRET|PASSWORD|CREDENTIAL|PRIVATE_KEY)"
+    severity: "REVIEW"
+    file_scope: "code"
+    notes: "Reading environment variables with sensitive names (TOKEN, SECRET, PASSWORD, etc.) not documented in .env.example."
+
   - name: "reverse_shell"
     regex: "(?m)^\\+.*(?:/dev/tcp/|\\bnc\\s+-e\\b|bash\\s+-i\\s+>&|\\bmkfifo\\b|\\bsocat\\b)"
     severity: "REVIEW"
