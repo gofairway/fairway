@@ -258,6 +258,173 @@ func (c *GitHubClient) ClosePR(ctx context.Context, owner, repo string, prNumber
 	return nil
 }
 
+// PostCommitStatus posts a commit status on a commit SHA with context "PR Guard".
+func (c *GitHubClient) PostCommitStatus(ctx context.Context, owner, repo, sha, state, description, targetURL string) error {
+	if sha == "" {
+		return fmt.Errorf("cannot post commit status without commit sha")
+	}
+	// GitHub status description max length is 140 characters
+	runes := []rune(description)
+	if len(runes) > 140 {
+		description = string(runes[:137]) + "..."
+	}
+
+	reqURL := fmt.Sprintf("%s/repos/%s/%s/statuses/%s", c.BaseURL, owner, repo, sha)
+	payload := map[string]string{
+		"state":       state,
+		"description": description,
+		"context":     "PR Guard",
+	}
+	if targetURL != "" {
+		payload["target_url"] = targetURL
+	}
+
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal commit status payload: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return fmt.Errorf("create commit status request: %w", err)
+	}
+	c.setHeaders(req)
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("execute commit status request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("post commit status failed (status %d): %s", resp.StatusCode, string(body))
+	}
+
+	return nil
+}
+
+type githubPRAPIResponse struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	User   struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	Head struct {
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Labels []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+}
+
+// ListOpenPRs lists open pull requests up to the specified limit.
+func (c *GitHubClient) ListOpenPRs(ctx context.Context, owner, repo string, limit int) ([]PRMetadata, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var results []PRMetadata
+	page := 1
+	perPage := 100
+	if limit < perPage {
+		perPage = limit
+	}
+
+	for {
+		reqURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=%d&page=%d", c.BaseURL, owner, repo, perPage, page)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create list open PRs request: %w", err)
+		}
+		c.setHeaders(req)
+
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("execute list open PRs request: %w", err)
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("list open PRs failed (status %d): %s", resp.StatusCode, string(body))
+		}
+
+		var prs []githubPRAPIResponse
+		err = json.NewDecoder(resp.Body).Decode(&prs)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("decode open PRs JSON on page %d: %w", page, err)
+		}
+
+		if len(prs) == 0 {
+			break
+		}
+
+		for _, p := range prs {
+			meta := PRMetadata{
+				Number:  p.Number,
+				Title:   p.Title,
+				Body:    p.Body,
+				Author:  p.User.Login,
+				HeadSHA: p.Head.SHA,
+			}
+			for _, l := range p.Labels {
+				meta.Labels = append(meta.Labels, l.Name)
+			}
+			results = append(results, meta)
+			if len(results) >= limit {
+				return results, nil
+			}
+		}
+
+		if len(prs) < perPage {
+			break
+		}
+		page++
+	}
+
+	return results, nil
+}
+
+// FetchPR fetches metadata for a specific PR by number.
+func (c *GitHubClient) FetchPR(ctx context.Context, owner, repo string, prNumber int) (*PRMetadata, error) {
+	reqURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.BaseURL, owner, repo, prNumber)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create fetch PR request: %w", err)
+	}
+	c.setHeaders(req)
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("execute fetch PR request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("fetch PR failed (status %d): %s", resp.StatusCode, string(body))
+	}
+
+	var p githubPRAPIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		return nil, fmt.Errorf("decode PR JSON: %w", err)
+	}
+
+	meta := &PRMetadata{
+		Number:  p.Number,
+		Title:   p.Title,
+		Body:    p.Body,
+		Author:  p.User.Login,
+		HeadSHA: p.Head.SHA,
+	}
+	for _, l := range p.Labels {
+		meta.Labels = append(meta.Labels, l.Name)
+	}
+	return meta, nil
+}
+
 func (c *GitHubClient) setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 	if c.Token != "" {

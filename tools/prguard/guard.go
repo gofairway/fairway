@@ -49,6 +49,7 @@ type PRFile struct {
 	RawURL      string `json:"raw_url,omitempty"`
 	ContentsURL string `json:"contents_url,omitempty"`
 	Patch       string `json:"patch,omitempty"`
+	Mode        string `json:"mode,omitempty"`
 }
 
 // PRMetadata contains essential PR-level metadata.
@@ -64,6 +65,7 @@ type PRMetadata struct {
 	ChangedFiles int      `json:"changed_files"`
 	Additions    int      `json:"additions"`
 	Deletions    int      `json:"deletions"`
+	HeadSHA      string   `json:"head_sha,omitempty"`
 }
 
 var (
