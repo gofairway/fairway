@@ -46,16 +46,17 @@ jobs:
       - name: Report self-test failure
         if: failure() && steps.selftest.outcome == 'failure'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ -n "$PR_HEAD_SHA" ]; then
-            curl -s -X POST \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github.v3+json" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$PR_HEAD_SHA" \
-              -d '{"state":"error","context":"PR Guard","description":"PR Guard self-test gate failed on base branch"}'
+            gh api \
+              --method POST \
+              "repos/$GITHUB_REPOSITORY/statuses/$PR_HEAD_SHA" \
+              -f state="error" \
+              -f context="PR Guard" \
+              -f description="PR Guard self-test gate failed on base branch"
           fi
 
       - name: Build PR Guard
