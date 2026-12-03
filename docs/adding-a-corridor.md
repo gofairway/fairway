@@ -9,12 +9,12 @@ Use the existing entries in `corridors.yaml` and the evidence notes in [`corrido
 You need the asset code and the issuer account for each side.
 
 - Native XLM has no issuer. Use an empty string for its issuer field. XLM is not currently a supported corridor side for FX benchmarking; see step 3.
-- For issued assets, find the issuer on Stellar Expert or query Horizon:
+- For issued assets, find the issuer on Stellar Expert or query Horizon. The examples below use HTTPie (`http`):
 
 ```bash
-curl --get 'https://horizon.stellar.org/assets' \
-  --data-urlencode 'asset_code=USDC' \
-  --data-urlencode 'asset_issuer=GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'
+http GET 'https://horizon.stellar.org/assets' \
+  asset_code==USDC \
+  asset_issuer==GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN
 ```
 
 Confirm that the code and issuer pair is the asset you intend to measure. A code alone is not unique on Stellar.
@@ -26,13 +26,13 @@ Verification is per leg. Do it independently for the sell asset and the buy asse
 1. Fetch the issuer account and read `home_domain`:
 
 ```bash
-curl 'https://horizon.stellar.org/accounts/<ISSUER_ACCOUNT_ID>'
+http GET 'https://horizon.stellar.org/accounts/<ISSUER_ACCOUNT_ID>'
 ```
 
 2. If `home_domain` is set, fetch its SEP-1 metadata:
 
 ```bash
-curl 'https://<HOME_DOMAIN>/.well-known/stellar.toml'
+http GET 'https://<HOME_DOMAIN>/.well-known/stellar.toml'
 ```
 
 3. Record what you actually found:
@@ -118,8 +118,8 @@ These commands use the default `corridors.yaml`. If `CORRIDORS_FILE` points to a
 Wait for PostgreSQL and Fairway to start, then check health and the seeded corridors:
 
 ```bash
-curl http://localhost:8080/healthz
-curl http://localhost:8080/corridors
+http GET http://localhost:8080/healthz
+http GET http://localhost:8080/corridors
 ```
 
 Watch the logs for the first measurement cycle:
@@ -134,7 +134,7 @@ Take the corridor ID from `/corridors`, then substitute it in the URL:
 
 ```bash
 # Example: corridor ID 1
-curl http://localhost:8080/corridors/1/history
+http GET http://localhost:8080/corridors/1/history
 ```
 
 For the first row, confirm that `ErrorMsg` is `null`, `ReferenceRate` is present, and `SellAmount` is `target_usd_value` divided by the sell asset's USD rate. PostgreSQL stores `SellAmount` with seven decimal places, so compare after rounding to seven decimals.
