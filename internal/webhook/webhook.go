@@ -37,6 +37,13 @@ const (
 	discordColorUnknown  = 0x95a5a6 // grey
 )
 
+// Discord rejects embeds whose title or field values exceed these lengths.
+// See https://discord.com/developers/docs/resources/message#embed-object-embed-limits.
+const (
+	discordTitleMaxLen      = 256
+	discordFieldValueMaxLen = 1024
+)
+
 // Payload is the JSON body posted to the webhook URL in FormatRaw.
 type Payload struct {
 	Event         string    `json:"event"` // always "corridor.state_change"
@@ -155,18 +162,29 @@ func discordMessage(corridor store.Corridor, event store.StateChangeEvent) disco
 	return discordPayload{
 		Embeds: []discordEmbed{
 			{
-				Title:       fmt.Sprintf("Corridor %s is now %s", corridor.Name, event.ToState),
+				Title:       truncate(fmt.Sprintf("Corridor %s is now %s", corridor.Name, event.ToState), discordTitleMaxLen),
 				Description: fmt.Sprintf("Integrity state changed from **%s** to **%s**.", event.FromState, event.ToState),
 				Color:       discordColor(event.ToState),
 				Timestamp:   event.OccurredAt.UTC().Format(time.RFC3339),
 				Fields: []discordEmbedField{
-					{Name: "Corridor", Value: corridor.Name, Inline: true},
+					{Name: "Corridor", Value: truncate(corridor.Name, discordFieldValueMaxLen), Inline: true},
 					{Name: "From", Value: string(event.FromState), Inline: true},
 					{Name: "To", Value: string(event.ToState), Inline: true},
 				},
 			},
 		},
 	}
+}
+
+// truncate shortens s to at most n characters, ending it with an ellipsis
+// when it had to be cut, so long corridor names cannot push an embed over
+// Discord's length limits.
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
 }
 
 // discordColor maps an integrity state to its Discord embed colour.

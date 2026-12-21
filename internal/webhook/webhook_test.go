@@ -374,3 +374,64 @@ func TestNewDispatcher_MixedCaseDiscordNormalised(t *testing.T) {
 		t.Fatalf("expected 1 embed, got %d", len(dp.Embeds))
 	}
 }
+
+func TestDiscordMessage_TitleBoundedToDiscordLimit(t *testing.T) {
+	event := store.StateChangeEvent{
+		FromState:  store.StateUsable,
+		ToState:    store.StateUnusable,
+		OccurredAt: time.Date(2026, 10, 5, 12, 30, 0, 0, time.UTC),
+	}
+	// "Corridor " + name + " is now unusable" adds 25 characters to the name.
+	cases := []struct {
+		name      string
+		nameLen   int
+		truncated bool
+	}{
+		{"fits exactly", 231, false},
+		{"one over", 232, true},
+		{"multibyte", 300, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := "a"
+			if tc.name == "multibyte" {
+				ch = "é"
+			}
+			name := strings.Repeat(ch, tc.nameLen)
+			dp := discordMessage(store.Corridor{ID: 1, Name: name}, event)
+			title := dp.Embeds[0].Title
+
+			if n := len([]rune(title)); n > discordTitleMaxLen {
+				t.Fatalf("title has %d characters, want <= %d", n, discordTitleMaxLen)
+			}
+			if got := strings.HasSuffix(title, "…"); got != tc.truncated {
+				t.Errorf("truncated = %v, want %v (title %q)", got, tc.truncated, title)
+			}
+			if !tc.truncated && title != "Corridor "+name+" is now unusable" {
+				t.Errorf("unexpected title %q", title)
+			}
+		})
+	}
+}
+
+func TestDiscordMessage_RawPayloadKeepsFullName(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p Payload
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Errorf("invalid raw payload: %v", err)
+		}
+		if len(p.CorridorName) != 300 {
+			t.Errorf("raw corridor_name was altered: got %d chars", len(p.CorridorName))
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := NewDispatcher(ts.URL, FormatRaw, logger)
+	corridor := store.Corridor{ID: 1, Name: strings.Repeat("a", 300)}
+	event := store.StateChangeEvent{FromState: store.StateUsable, ToState: store.StateUnusable, OccurredAt: time.Now()}
+	if err := d.Dispatch(context.Background(), corridor, event); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+}
