@@ -75,13 +75,22 @@ func run(logger *slog.Logger) error {
 	)
 
 	// --- HTTP server ---
-	apiServer := api.New(st, logger)
+	apiServer := api.New(st, logger, api.Config{
+		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
+		RateLimitEnabled:   cfg.RateLimitEnabled,
+		RateLimitRPS:       cfg.RateLimitRPS,
+		RateLimitBurst:     cfg.RateLimitBurst,
+		TrustProxy:         cfg.TrustProxy,
+	})
+	defer apiServer.Close()
 	httpServer := &http.Server{
-		Addr:         cfg.ListenAddr,
-		Handler:      apiServer,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              cfg.ListenAddr,
+		Handler:           apiServer,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20, // 1 MiB
 	}
 
 	// Run HTTP server in background.
