@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -55,7 +56,8 @@ type AppConfig struct {
 	UnusableLossPct float64 // loss % above which a corridor is "unusable"
 
 	// Webhook
-	WebhookURL string // plain HTTP POST target; empty disables webhooks
+	WebhookURL    string // plain HTTP POST target; empty disables webhooks
+	WebhookFormat string // payload format: "raw" (default) or "discord"
 
 	// Reference rate
 	ReferenceRateURL string // URL template for FX reference rate (optional)
@@ -79,6 +81,11 @@ type AppConfig struct {
 
 // Load builds an AppConfig from environment variables and parses the corridors file.
 func Load() (*AppConfig, error) {
+	webhookFmt, err := webhookFormat(env("WEBHOOK_FORMAT", "raw"))
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &AppConfig{
 		DatabaseURL:        env("DATABASE_URL", ""),
 		HorizonURL:         env("HORIZON_URL", "https://horizon.stellar.org"),
@@ -87,6 +94,7 @@ func Load() (*AppConfig, error) {
 		DegradedLossPct:    envFloat("DEGRADED_LOSS_PCT", 2.5),
 		UnusableLossPct:    envFloat("UNUSABLE_LOSS_PCT", 5.0),
 		WebhookURL:         env("WEBHOOK_URL", ""),
+		WebhookFormat:      webhookFmt,
 		ReferenceRateURL:   env("REFERENCE_RATE_URL", "https://api.frankfurter.dev/v2/rates"),
 		CorridorsFile:      env("CORRIDORS_FILE", "corridors.yaml"),
 		ListenAddr:         env("LISTEN_ADDR", ":8080"),
@@ -129,6 +137,21 @@ func LoadCorridors(path string) ([]CorridorConfig, error) {
 		}
 	}
 	return out, nil
+}
+
+// webhookFormat validates and normalises the WEBHOOK_FORMAT value. It accepts
+// "raw" or "discord" (case-insensitive); an empty value defaults to "raw". Any
+// other value is rejected so a typo (e.g. "discrod") fails fast at startup
+// instead of silently delivering the raw payload.
+func webhookFormat(v string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "raw":
+		return "raw", nil
+	case "discord":
+		return "discord", nil
+	default:
+		return "", fmt.Errorf("unsupported WEBHOOK_FORMAT %q (want \"raw\" or \"discord\")", v)
+	}
 }
 
 func env(key, def string) string {
